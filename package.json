@@ -1,0 +1,31 @@
+{
+  "name": "cake-factory-system",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Информационная система изготовления тортов на заказ",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "import:materials": "node scripts/import-materials.js",
+    "backup": "node scripts/backup.js",
+    "stop": "node scripts/stop.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "express-session": "^1.18.2",
+    "helmet": "^8.1.0",
+    "read-excel-file": "^9.3.25",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "playwright": "^1.56.1"
+  }
+}

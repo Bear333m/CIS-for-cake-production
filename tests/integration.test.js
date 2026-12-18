@@ -1,0 +1,287 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import {mkdtemp,rm} from 'node:fs/promises';
+import crypto from 'node:crypto';
+
+const testDir=await mkdtemp(path.join(os.tmpdir(),'cake-sqlite-'));
+process.env.MEDIA_ROOT=testDir;
+process.env.SQLITE_PATH=path.join(testDir,'test.sqlite');
+const {pool,migrate}=await import('../server/db.js');
+await migrate();
+const {createApp}=await import('../server/app.js');
+const app=createApp();const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+const base='http://127.0.0.1:'+server.address().port;
+function client(){return {cookie:'',csrf:'',async req(url,body,method=body===undefined?'GET':'POST'){
+ const response=await fetch(base+'/api'+url,{method,headers:{'Content-Type':'application/json','X-CSRF-Token':this.csrf,...(this.cookie?{Cookie:this.cookie}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});
+ const cookie=response.headers.get('set-cookie');if(cookie)this.cookie=cookie.split(';')[0];
+ const data=await response.json();if(data.csrf)this.csrf=data.csrf;return {status:response.status,data};
+},async login(login,password='SecurePass8'){await this.req('/session');const r=await this.req('/login',{login,password});assert.equal(r.status,200,JSON.stringify(r.data));return r.data.user;}};}
+const director=client(),cm=client(),pm=client(),master=client(),customer=client(),other=client();
+let u={},material,product,order,equipment,type,supplier;
+const ok=async(promise,status=200)=>{const r=await promise;assert.equal(r.status,status,JSON.stringify(r.data));return r.data;};
+try{
+ await test('Начальная база пустая, первый директор создаётся однократно, пароли хешируются',async()=>{
+  assert.equal((await ok(director.req('/session'))).setup,true);
+  u.director=await ok(director.req('/setup',{login:'chief',password:'SecurePass8',full_name:'Директор'}),201);
+  assert.equal((await director.req('/setup',{login:'chief2',password:'SecurePass8'})).status,409);
+  await director.login('chief');
+  const saved=(await pool.query('SELECT password_hash FROM users WHERE id=$1',[u.director.id])).rows[0];assert.match(saved.password_hash,/^\$2/);assert.notEqual(saved.password_hash,'SecurePass8');
+  for(const [role,login] of [['client-manager','manager'],['purchase-manager','buyer'],['master','technologist'],['customer','client'],['customer','another']])u[login]=await ok(director.req('/users',{login,password:'SecurePass8',role,full_name:login}),201);
+  await cm.login('manager');await pm.login('buyer');await master.login('technologist');await customer.login('client');await other.login('another');
+ });
+ await test('Сервер защищает роли, CSRF, регистрационные пароли и логины',async()=>{
+  assert.equal((await customer.req('/materials')).status,403);
+  assert.equal((await cm.req('/materials',{name:'Недопустимо'})).status,403);
+  assert.equal((await master.req('/users',{})).status,403);
+  const unauth=client();await unauth.req('/session');assert.equal((await unauth.req('/orders')).status,401);
+  const csrf=director.csrf;director.csrf='wrong';assert.equal((await director.req('/catalog/suppliers',{name:'No'})).status,403);director.csrf=csrf;
+  assert.equal((await other.req('/register',{login:'third',password:'lowercase'})).status,400);
+  assert.equal((await other.req('/register',{login:'CLIENT',password:'SecurePass8'})).status,409);
+ });
+ await test('Справочники, материалы и инструменты сохраняются и фильтруются',async()=>{
+  supplier=await ok(pm.req('/catalog/suppliers',{name:'Поставщик',delivery_days:2,address:''}),201);
+  type=await ok(pm.req('/catalog/material_types',{name:'Тип',kind:'ingredient'}),201);
+  material=await ok(pm.req('/materials',{kind:'ingredient',sku:'TEST-1',name:'Материал',type_id:type.id,unit:'кг',quantity:1,price:25,supplier_id:supplier.id,expires_on:'2099-12-01'}),201);
+  assert.equal((await ok(pm.req('/materials?kind=ingredient'))).count,1);
+  assert.equal((await ok(pm.req('/materials?to=2020-01-01'))).count,0);
+  assert.equal((await ok(pm.req('/materials?search=TEST-1'))).cost,25);assert.equal((await ok(pm.req('/materials?search=материал'))).count,1);
+  assert.equal((await pm.req('/materials/'+material.id,undefined,'DELETE')).status,400);
+  assert.equal((await pm.req('/catalog/material_types/'+type.id,{name:type.name,kind:'decoration'},'PUT')).status,400);
+  const dt=await ok(pm.req('/catalog/material_types',{name:'Декор',kind:'decoration'}),201);
+  const decoration={kind:'decoration',sku:'DECOR-1',name:'Украшение',type_id:dt.id,unit:'шт',quantity:0,price:10};
+  assert.equal((await pm.req('/materials',{...decoration,price_quantity:0})).status,400);
+  const d=await ok(pm.req('/materials',{...decoration,weight:1}),201);
+  assert.equal((await ok(pm.req('/materials?kind=decoration'))).count,1);
+  await ok(pm.req('/materials/'+d.id,undefined,'DELETE'));
+  const tt=await ok(director.req('/catalog/tool_types',{name:'Форма'}),201);
+  const tool=await ok(director.req('/tools',{name:'Инструмент',type_id:tt.id,wear:'Новый',purchased_on:'2020-01-01',quantity:2}),201);
+  assert.ok((await ok(director.req('/tools')))[0].age_months>0);
+  await ok(director.req('/tools/'+tool.id,undefined,'DELETE'));
+ });
+ await test('Заказ содержит размеры и изображения в SQLite, чужие заявки недоступны',async()=>{
+  const png={name:'pixel.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII='};
+  order=await ok(customer.req('/orders',{name:'Заказ',description:'Описание',sizes:[{name:'Диаметр',unit:'см',value:20}],images:[png]}),201);
+  assert.equal((await ok(customer.req('/orders?group=new'))).length,1);assert.equal((await ok(customer.req('/orders?group=current'))).length,0);assert.equal(order.number.length,12);assert.equal(order.status,'new');
+  product=await ok(customer.req('/orders/'+order.id));assert.equal(product.images.length,1);assert.equal(product.sizes[0].value,20);
+  assert.equal((await other.req('/orders/'+order.id)).status,403);
+  assert.equal((await ok(other.req('/orders'))).length,0);
+  await ok(customer.req('/orders/'+order.id,{name:'Исправленный заказ',description:'Описание',sizes:product.sizes,version:order.version,product_version:product.version},'PUT'));
+  order=(await ok(customer.req('/orders')))[0];
+  assert.equal((await director.req('/orders/'+order.id+'/status',{status:'production',version:order.version})).status,403);
+  await ok(cm.req('/orders/'+order.id+'/status',{status:'specification',version:order.version}));
+  order=(await ok(cm.req('/orders')))[0];
+  assert.equal((await customer.req('/orders/'+order.id,{name:'Запрет',description:'',sizes:[],version:order.version,product_version:product.version},'PUT')).status,400);
+ });
+ await test('Мастер составляет вложенную спецификацию; циклы откатываются',async()=>{
+  const et=await ok(director.req('/catalog/equipment_types',{name:'Печь'}),201);
+  equipment=await ok(director.req('/catalog/equipment',{name:'Печь',marking:'E1',type_id:et.id,wear:'Новый',purchased_on:'2020-01-01',quantity:1}),201);
+  let child=await ok(master.req('/products',{name:'Полуфабрикат',kind:'semifinished',description:'',sizes:[]}),201);
+  child=await ok(master.req('/products/'+child.id,{name:child.name,description:'',sizes:[],version:child.version,materials:[{material_id:material.id,quantity:2}],components:[],operations:[{name:'Обработка',equipment_type_id:et.id,minutes:10,description:''}]},'PUT'));
+  product=await ok(master.req('/products',{name:'Каталожное изделие',description:'Спецификация',sizes:[]}),201);
+  order=await ok(cm.req('/orders/'+order.id+'/specification',{specification_id:product.id,version:order.version},'PUT'));
+  await ok(master.req('/products/'+product.id,{name:product.name,description:product.description,sizes:product.sizes,version:product.version,materials:[],components:[{component_id:child.id,quantity:2}],operations:[{name:'Сборка',equipment_type_id:null,minutes:5,description:''}]},'PUT'));
+  assert.equal((await master.req('/products/'+child.id,{name:child.name,description:'',sizes:[],version:child.version,materials:[],components:[{component_id:product.id,quantity:1}],operations:[]},'PUT')).status,400);
+  assert.equal((await ok(master.req('/products/'+child.id))).components.length,0);
+  const estimated=await ok(cm.req('/orders/'+order.id+'/estimate'));assert.equal(estimated.rows[0].required,4);assert.equal(estimated.rows[0].shortage,3);assert.equal(estimated.cost,100);assert.equal(estimated.delivery_days,2);assert.equal(estimated.production.minutes,25);assert.equal(estimated.gantt.minutes,15);assert.equal(estimated.gantt.rows.length,2);assert.equal(estimated.production.rows.length,3);
+  material=await ok(pm.req('/materials/'+material.id,{...material,price_quantity:2,manufactured_on:'2020-01-01'},'PUT'));assert.equal((await ok(cm.req('/orders/'+order.id+'/estimate'))).cost,50);assert.equal((await ok(pm.req('/materials'))).cost,12.5);assert.equal((await ok(pm.req('/reports/stock?kind=ingredient')))[0].cost,12.5);assert.equal((await pm.req('/materials/'+material.id,{...material,manufactured_on:'2099-12-02'},'PUT')).status,400);material=await ok(pm.req('/materials/'+material.id,{...material,price_quantity:1},'PUT'));
+ });
+ await test('Подтверждение требует цены, срока и предоплаты; спецификация фиксируется',async()=>{
+  assert.equal((await cm.req('/orders/'+order.id+'/status',{status:'confirmation',version:order.version})).status,400);
+  order=await ok(cm.req('/orders/'+order.id+'/status',{status:'confirmation',version:order.version,cost:500,planned_on:'2099-01-01'}));
+  assert.equal((await customer.req('/orders/'+order.id+'/status',{status:'procurement',version:order.version,paid:250})).status,403);
+  assert.equal((await cm.req('/orders/'+order.id+'/status',{status:'procurement',version:order.version,paid:200})).status,400);
+  order=await ok(cm.req('/orders/'+order.id+'/status',{status:'procurement',version:order.version,paid:250}));
+  product=await ok(master.req('/products/'+order.product_id));
+  assert.equal((await master.req('/products/'+product.id,{name:product.name,description:'',sizes:[],version:product.version,materials:[],components:[],operations:[]},'PUT')).status,409);
+  assert.equal((await customer.req('/orders/'+order.id+'/status',{status:'cancelled',version:order.version})).status,403);
+ });
+ await test('Нехватка и просрочка блокируют списание; параллельный переход списывает ровно один раз',async()=>{
+  assert.equal((await pm.req('/orders/'+order.id+'/status',{status:'production',version:order.version})).status,400);
+  assert.equal((await pool.query('SELECT quantity FROM materials WHERE id=$1',[material.id])).rows[0].quantity,1);
+  material=await ok(pm.req('/materials/'+material.id,{...material,quantity:10,expires_on:'2020-01-01'},'PUT'));
+  assert.equal((await pm.req('/orders/'+order.id+'/status',{status:'production',version:order.version})).status,400);
+  material=await ok(pm.req('/materials/'+material.id,{...material,expires_on:'2099-12-01'},'PUT'));
+  const results=await Promise.all([pm.req('/orders/'+order.id+'/status',{status:'production',version:order.version}),pm.req('/orders/'+order.id+'/status',{status:'production',version:order.version})]);
+  assert.equal(results.filter(r=>r.status===200).length,1);assert.ok(results.some(r=>r.status===403||r.status===409));
+  assert.equal((await pool.query('SELECT quantity FROM materials WHERE id=$1',[material.id])).rows[0].quantity,6);
+  assert.equal((await pool.query('SELECT count(*) count FROM stock_movements WHERE order_id=$1',[order.id])).rows[0].count,1);
+  order=(await ok(master.req('/orders')))[0];
+ });
+ await test('Контроль качества блокирует готовность до исправления всех оценок',async()=>{
+  order=await ok(master.req('/orders/'+order.id+'/status',{status:'quality',version:order.version}));
+  assert.equal((await master.req('/orders/'+order.id+'/status',{status:'ready',version:order.version})).status,400);
+  let check=await ok(master.req('/orders/'+order.id+'/quality',{name:'Проверка',passed:false,comment:'Исправить'}));
+  assert.equal((await master.req('/orders/'+order.id+'/status',{status:'ready',version:order.version})).status,400);
+  await ok(master.req('/orders/'+order.id+'/quality',{id:check.id,name:check.name,passed:true,comment:'Исправлено'}));
+  order=await ok(master.req('/orders/'+order.id+'/status',{status:'ready',version:order.version}));
+  assert.equal((await cm.req('/orders/'+order.id+'/status',{status:'completed',version:order.version,paid:499})).status,400);
+  order=await ok(cm.req('/orders/'+order.id+'/status',{status:'completed',version:order.version,paid:500}));
+  assert.equal((await ok(director.req('/orders/'+order.id+'/history'))).length,8);
+ });
+ await test('Сбои, планировка с поворотом, отчёты и оптимистическая блокировка сохраняются',async()=>{
+  const reason=await ok(master.req('/catalog/failure_reasons',{name:'Причина'}),201);
+  let f=await ok(master.req('/failures',{equipment_id:equipment.id,reason_id:reason.id,started_at:'2020-01-01T10:00:00+03:00'}));
+  await ok(master.req('/failures/'+f.id,{equipment_id:equipment.id,reason_id:reason.id,started_at:'2020-01-01T10:00:00+03:00',ended_at:'2020-01-01T11:00:00+03:00',comment:''},'PUT'));
+  assert.equal((await ok(director.req('/failures')))[0].downtime_minutes,60);
+  let w=await ok(director.req('/workshops',{name:'Цех'}),201);
+  const body={name:w.name,version:w.version,rotation:90,markers:[{kind:'exit',x:12,y:30,label:''}]};
+  w=await ok(director.req('/workshops/'+w.id,body,'PUT'));
+  assert.equal((await director.req('/workshops/'+w.id,body,'PUT')).status,409);
+  const saved=(await ok(director.req('/workshops')))[0];assert.equal(saved.rotation,90);assert.equal(saved.markers[0].x,12);
+  assert.ok((await ok(director.req('/reports/stock?kind=ingredient'))).length>0);
+ });
+ await test('Старая нулевая позиция удаляется, исходные пользователи не теряются, выход закрывает доступ',async()=>{
+  let m=await ok(pm.req('/materials',{kind:'ingredient',sku:'ZERO',name:'Нулевая позиция',type_id:type.id,unit:'кг',quantity:2,price:1}),201);
+  m=await ok(pm.req('/materials/'+m.id,{...m,quantity:0},'PUT'));await ok(pm.req('/materials/'+m.id,undefined,'DELETE'));
+  assert.equal((await pool.query('SELECT count(*) n FROM stock_movements WHERE material_sku=$1',['ZERO'])).rows[0].n,2);
+  assert.equal((await director.req('/users/'+u.director.id,{login:'chief',full_name:'',email:'',role:'customer',active:true},'PUT')).status,400);
+  await ok(other.req('/logout',{}));assert.equal((await other.req('/orders')).status,401);
+ });
+ await test('Мастер читает инструменты без права записи; изображения изделия сохраняются атомарно',async()=>{
+  assert.equal((await master.req('/tools')).status,200);assert.equal((await master.req('/tools',{})).status,403);
+  const before=(await pool.query('SELECT count(*) n FROM products')).rows[0].n;
+  assert.equal((await master.req('/products',{name:'Проверка отката',instructions:'Инструкция',images:[{name:'bad.png',data:'AAAA'}]})).status,400);
+  assert.equal((await pool.query('SELECT count(*) n FROM products')).rows[0].n,before);
+  const p=await ok(master.req('/products',{name:'Изделие с инструкцией',instructions:'Шаг 1. Шаг 2.',images:[{name:'image.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII='}]}),201);
+  const saved=await ok(master.req('/products/'+p.id));assert.equal(saved.instructions,'Шаг 1. Шаг 2.');assert.equal(saved.images.length,1);
+  await ok(master.req('/products/'+p.id,{name:p.name,version:p.version,description:'Обновлено',sizes:[],materials:[],components:[],operations:[]},'PUT'));
+  assert.equal((await ok(master.req('/products/'+p.id))).instructions,'Шаг 1. Шаг 2.');
+ });
+ await test('Одна спецификация используется в разных заказах; заявки, фотографии и списания независимы',async()=>{
+  await other.login('another');
+  const sourceId=order.specification_id;
+  const source=await ok(master.req('/products/'+sourceId));
+  const catalogueBefore=(await ok(master.req('/products'))).map(p=>p.id);
+  const allProductsBefore=(await pool.query('SELECT count(*) n FROM products')).rows[0].n;
+  const png={name:'private-order.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII='};
+  let first=await ok(customer.req('/orders',{name:'Первый экземпляр',description:'Индивидуальное описание',specification_id:sourceId,images:[png]}),201);
+  let second=await ok(other.req('/orders',{name:'Второй экземпляр',description:'Другое описание',specification_id:sourceId}),201);
+  assert.equal(first.product_id,null);assert.equal(second.product_id,null);assert.equal((await pool.query('SELECT count(*) n FROM products')).rows[0].n,allProductsBefore);
+  const details=await ok(customer.req('/orders/'+first.id));assert.equal(details.images.length,1);assert.equal((await ok(other.req('/orders/'+second.id))).images.length,0);
+  assert.equal((await other.req('/media/'+details.images[0].id)).status,403);
+  first=await ok(customer.req('/orders/'+first.id,{name:'Измененная заявка',description:'Новые пожелания',specification_id:sourceId,version:first.version},'PUT'));
+  assert.equal((await ok(master.req('/products/'+sourceId))).description,source.description);
+  const doomed=await ok(customer.req('/orders',{name:'Удаляемая заявка',specification_id:sourceId}),201);await ok(customer.req('/orders/'+doomed.id,undefined,'DELETE'));assert.equal((await ok(master.req('/products/'+sourceId))).id,sourceId);
+  first=await ok(cm.req('/orders/'+first.id+'/status',{status:'specification',version:first.version}));second=await ok(cm.req('/orders/'+second.id+'/status',{status:'specification',version:second.version}));
+  first=await ok(cm.req('/orders/'+first.id+'/status',{status:'confirmation',version:first.version,cost:500,planned_on:'2099-01-01'}));
+  assert.notEqual(first.product_id,sourceId);
+  const child=await ok(master.req('/products/'+source.components[0].component_id));
+  await ok(master.req('/products/'+child.id,{name:child.name,description:child.description,instructions:child.instructions,sizes:child.sizes,version:child.version,materials:child.materials.map(m=>({material_id:m.material_id,quantity:3})),components:child.components,operations:child.operations},'PUT'));
+  second=await ok(cm.req('/orders/'+second.id+'/status',{status:'confirmation',version:second.version,cost:500,planned_on:'2099-01-01'}));assert.notEqual(first.product_id,second.product_id);
+  assert.equal((await ok(cm.req('/orders/'+first.id+'/estimate'))).rows[0].required,4);assert.equal((await ok(cm.req('/orders/'+second.id+'/estimate'))).rows[0].required,6);
+  assert.deepEqual((await ok(master.req('/products'))).map(p=>p.id),catalogueBefore);
+  const current=(await ok(pm.req('/materials'))).rows.find(m=>m.id===material.id);await ok(pm.req('/materials/'+material.id,{...current,quantity:20},'PUT'));
+  for(const item of [first,second]){
+   const procurement=await ok(cm.req('/orders/'+item.id+'/status',{status:'procurement',version:item.version,paid:250}));
+   await ok(pm.req('/orders/'+item.id+'/status',{status:'production',version:procurement.version}));
+  }
+  assert.equal((await pool.query('SELECT quantity FROM materials WHERE id=$1',[material.id])).rows[0].quantity,10);
+  assert.equal((await pool.query('SELECT count(*) n FROM stock_movements WHERE order_id IN($1,$2)',[first.id,second.id])).rows[0].n,2);
+ });
+ await test('Директор создаёт и редактирует спецификации, любые заказы, фотографии, сбои и качество',async()=>{
+  const semi=await ok(director.req('/products',{name:'Крем директора',kind:'semifinished'}),201);
+  const measurements=[{name:'Количество ярусов',unit:'шт',value:2},{name:'Суммарная высота',unit:'см',value:999},{name:'Высота яруса 1',unit:'см',value:5.5},{name:'Высота яруса 2',unit:'см',value:6.25},{name:'Диаметр яруса 1',unit:'см',value:25}];
+  let recipe=await ok(director.req('/products',{name:'Торт директора',kind:'finished',sizes:measurements}),201);
+  let details=await ok(director.req('/products/'+recipe.id));assert.equal('sizes' in details,false);assert.equal('is_cake' in details,false);assert.equal(details.kind,'finished');
+  recipe=await ok(director.req('/products/'+recipe.id,{...details,description:'Изменено директором',materials:[{material_id:material.id,quantity:1}],components:[],operations:[{name:'Сборка',equipment_type_id:null,minutes:5}]},'PUT'));
+  assert.equal((await customer.req('/products',{name:'Нет прав'})).status,403);
+  assert.equal((await cm.req('/products/'+recipe.id,{...details},'PUT')).status,403);
+  assert.equal((await director.req('/orders',{name:'Неверные ярусы',customer_id:u.client.id,sizes:[{name:'Количество ярусов',unit:'шт',value:1.5}]})).status,400);
+  assert.equal((await customer.req('/orders',{name:'Заказ полуфабриката',specification_id:semi.id})).status,400);
+  let item=await ok(director.req('/orders',{name:'Заказ директора',customer_id:u.client.id,specification_id:recipe.id}),201);assert.equal(item.manager_id,u.director.id);
+  const png={name:'director.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII='};
+  const photo=await ok(director.req('/products/'+recipe.id+'/images',png),201);await ok(director.req('/products/'+recipe.id+'/images/'+photo.id,undefined,'DELETE'));
+  await ok(director.req('/orders/'+item.id+'/images',png),201);
+  item=await ok(director.req('/orders/'+item.id,{name:'Исправлен директором',description:'Новые данные',version:item.version,specification_id:recipe.id,sizes:measurements,customer_id:u.another.id,manager_id:u.manager.id},'PUT'));
+  assert.equal(item.customer_id,u.another.id);assert.equal(item.manager_id,u.manager.id);
+  const independent=await ok(director.req('/orders',{name:'Другие размеры',customer_id:u.client.id,specification_id:recipe.id,sizes:[{name:'Количество ярусов',unit:'шт',value:1},{name:'Высота яруса 1',unit:'см',value:20}]}),201);assert.equal((await ok(director.req('/orders/'+independent.id))).sizes.find(x=>x.name==='Суммарная высота').value,20);assert.equal((await ok(director.req('/orders/'+item.id))).sizes.find(x=>x.name==='Суммарная высота').value,11.75);assert.equal((await pool.query("SELECT 1 FROM sqlite_master WHERE name='product_sizes'")).rowCount,0);
+  item=await ok(director.req('/orders/'+item.id+'/status',{status:'confirmation',version:item.version,cost:100,planned_on:'2099-01-01'}));
+  assert.equal((await ok(director.req('/products/'+item.product_id))).kind,'finished');assert.equal('sizes' in (await ok(director.req('/products/'+item.product_id))),false);assert.equal((await ok(director.req('/orders/'+item.id))).sizes.find(x=>x.name==='Суммарная высота').value,11.75);
+  item=await ok(director.req('/orders/'+item.id+'/status',{status:'procurement',version:item.version,paid:50}));
+  const snapshot=await ok(director.req('/products/'+item.product_id));
+  await ok(director.req('/products/'+snapshot.id,{...snapshot,instructions:'Исправлено директором'},'PUT'));
+  item=await ok(director.req('/orders/'+item.id,{name:item.name,description:'Редактирование после подтверждения',version:item.version,specification_id:recipe.id,cost:120,paid:60,planned_on:'2099-01-02'},'PUT'));assert.equal(item.cost,120);
+  assert.equal((await director.req('/orders/'+item.id,{name:item.name,version:item.version,specification_id:recipe.id,cost:200,paid:1},'PUT')).status,400);
+  item=await ok(director.req('/orders/'+item.id+'/status',{status:'production',version:item.version}));
+  item=await ok(director.req('/orders/'+item.id+'/status',{status:'quality',version:item.version}));
+  let check=await ok(director.req('/orders/'+item.id+'/quality',{name:'Высота',passed:false}));assert.equal((await director.req('/orders/'+item.id+'/status',{status:'ready',version:item.version})).status,400);
+  await ok(director.req('/orders/'+item.id+'/quality',{id:check.id,name:'Высота',passed:true}));
+  item=await ok(director.req('/orders/'+item.id+'/status',{status:'ready',version:item.version}));
+  item=await ok(director.req('/orders/'+item.id+'/status',{status:'completed',version:item.version,paid:120}));
+  assert.equal((await ok(director.req('/orders/'+item.id+'/quality'))).length,1);
+  const eq=await ok(director.req('/catalog/equipment',{name:'Тестовая печь директора',type_id:equipment.type_id,wear:'Новый',purchased_on:'2020-01-01',quantity:1}),201);
+  const reason=await ok(director.req('/catalog/failure_reasons',{name:'Причина директора'}),201);
+  const failure=await ok(director.req('/failures',{equipment_id:eq.id,reason_id:reason.id,started_at:new Date(Date.now()-120000).toISOString()}));
+  await ok(director.req('/failures/'+failure.id,{equipment_id:eq.id,reason_id:reason.id,started_at:failure.started_at,ended_at:new Date(Date.now()-60000).toISOString(),comment:'Исправлено директором'},'PUT'));
+ });
+ await test('Полная спецификация создаётся атомарно вместе с составом, полуфабрикатами и операциями',async()=>{
+  const dt=await ok(director.req('/catalog/material_types',{name:'Декор полного рецепта',kind:'decoration'}),201);
+  const decoration=await ok(director.req('/materials',{kind:'decoration',sku:'FULL-DECOR',name:'Декор полного рецепта',type_id:dt.id,unit:'шт',quantity:10,price:2}),201);
+  const component=await ok(master.req('/products',{name:'Крем полного рецепта',kind:'semifinished',materials:[{material_id:material.id,quantity:0.5}],operations:[{name:'Смешать крем',minutes:5}]}),201);
+  const payload={name:'Полный рецепт',kind:'finished',materials:[{material_id:material.id,quantity:1},{material_id:decoration.id,quantity:3}],components:[{component_id:component.id,quantity:2}],operations:[{name:'Собрать',minutes:10,description:'Собрать слои'},{name:'Украсить',minutes:7,description:'Добавить декор'}]};
+  const recipe=await ok(master.req('/products',payload),201),saved=await ok(master.req('/products/'+recipe.id));
+  assert.equal(saved.materials.length,2);assert.equal(saved.materials.find(x=>x.kind==='ingredient').quantity,1);assert.equal(saved.materials.find(x=>x.kind==='decoration').quantity,3);assert.equal(saved.components[0].quantity,2);assert.deepEqual(saved.operations.map(x=>[x.name,x.position]),[['Собрать',1],['Украсить',2]]);
+  assert.equal((await master.req('/products/'+recipe.id,{name:recipe.name,version:recipe.version},'PUT')).status,400);assert.equal((await ok(master.req('/products/'+recipe.id))).materials.length,2);
+  const before=(await pool.query('SELECT COUNT(*) count FROM products')).rows[0].count;
+  assert.equal((await master.req('/products',{...payload,name:'Не сохранится',components:[{component_id:recipe.id,quantity:1}]})).status,400);
+  assert.equal((await master.req('/products',{...payload,name:'Повтор материала',materials:[payload.materials[0],payload.materials[0]]})).status,409);
+  assert.equal((await master.req('/products',{...payload,name:'Неверное время',operations:[{name:'Ошибка',minutes:0}]})).status,400);
+  assert.equal((await pool.query('SELECT COUNT(*) count FROM products')).rows[0].count,before);assert.equal((await ok(master.req('/products/'+recipe.id))).materials.length,2);
+ });
+ await test('Каталог отделён от партий; списание FEFO исключает просрочку и выполняется один раз',async()=>{
+  const item=await ok(director.req('/material-catalog',{kind:'ingredient',sku:'ИНГ-101',name:'Продукт партий',type_id:type.id,unit:'кг',price:20,price_quantity:2}),201);
+  assert.equal((await ok(director.req('/material-batches'))).rows.filter(x=>x.material_id===item.id).length,0);
+  const batches=[];for(const [quantity,expires_on] of [[100,'2020-01-01'],[1.5,'2099-01-01'],[5,'2099-01-02'],[2,null]])batches.push(await ok(director.req('/material-batches',{material_id:item.id,quantity,expires_on}),201));
+  assert.equal((await customer.req('/material-batches')).status,403);assert.equal((await master.req('/material-batches',{material_id:item.id,quantity:2})).status,403);
+  assert.equal((await director.req('/material-batches',{material_id:item.id,quantity:1,manufactured_on:'2099-02-01',expires_on:'2099-01-01'})).status,400);
+  const current=(await ok(director.req('/material-catalog'))).find(x=>x.id===item.id);await ok(director.req('/material-catalog/'+item.id,{...current,description:'Обновление каталога'},'PUT'));assert.deepEqual((await pool.query('SELECT quantity FROM material_batches WHERE material_id=$1 ORDER BY id',[item.id])).rows.map(x=>x.quantity),[100,1.5,5,2]);
+  const recipe=await ok(director.req('/products',{name:'Списание партий',materials:[{material_id:item.id,quantity:4}],operations:[{name:'Сборка',minutes:1}]}),201);
+  let o=await ok(director.req('/orders',{name:'Заказ партий',customer_id:u.client.id,specification_id:recipe.id}),201);
+  assert.equal((await ok(director.req('/orders/'+o.id+'/estimate'))).rows[0].available,8.5);
+  o=await ok(director.req('/orders/'+o.id+'/status',{status:'confirmation',version:o.version,cost:100,planned_on:'2099-01-01'}));o=await ok(director.req('/orders/'+o.id+'/status',{status:'procurement',version:o.version,paid:50}));
+  const results=await Promise.all([director.req('/orders/'+o.id+'/status',{status:'production',version:o.version}),director.req('/orders/'+o.id+'/status',{status:'production',version:o.version})]);assert.equal(results.filter(x=>x.status===200).length,1);
+  assert.deepEqual((await pool.query('SELECT quantity FROM material_batches WHERE material_id=$1 ORDER BY id',[item.id])).rows.map(x=>x.quantity),[100,0,2.5,2]);assert.equal((await pool.query('SELECT COUNT(*) n FROM stock_batch_usage WHERE order_id=$1',[o.id])).rows[0].n,2);
+  assert.equal((await director.req('/material-batches/'+batches[2].id,{...batches[2],quantity:7},'PUT')).status,409);
+ });
+ await test('Удаление изображений при сохранении спецификации атомарно и проверяет принадлежность',async()=>{
+  const image={name:'editor.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII='};
+  const p=await ok(director.req('/products',{name:'Проверка удаления фото',images:[image,image]}),201);let data=await ok(director.req('/products/'+p.id));assert.equal(data.images.length,2);
+  await ok(director.req('/products/'+p.id,{...data,images:[],materials:[],components:[],operations:[],deleted_image_ids:[data.images[0].id]},'PUT'));data=await ok(director.req('/products/'+p.id));assert.equal(data.images.length,1);
+  assert.equal((await director.req('/products/'+p.id,{...data,name:'Не сохранится',images:[],materials:[],components:[],operations:[],deleted_image_ids:[data.images[0].id,999999]},'PUT')).status,400);
+  const unchanged=await ok(director.req('/products/'+p.id));assert.equal(unchanged.images.length,1);assert.equal(unchanged.name,p.name);
+ });
+ await test('Изображения являются файлами; откат удаляет новые файлы, резервная копия содержит изображения',async()=>{
+  const {readFile,readdir}=await import('node:fs/promises');const {mediaFilePath}=await import('../server/media-store.js');
+  const row=(await pool.query('SELECT * FROM media LIMIT 1')).rows[0];assert.equal('data' in row,false);assert.ok((await readFile(mediaFilePath(row.path))).length>0);
+  const directory=path.join(testDir,'uploads','media'),before=await readdir(directory);
+  const unique=Buffer.concat([await readFile(mediaFilePath(row.path)),Buffer.from('unique-rollback-check')]);
+  assert.equal((await director.req('/products',{name:'Откат файлов',images:[{name:'unique.png',data:unique.toString('base64')},{name:'bad.png',data:'AAAA'}]})).status,400);
+  assert.deepEqual(await readdir(directory),before);
+  const {execFile}=await import('node:child_process');const {promisify}=await import('node:util');const target=path.join(testDir,'backup.sqlite');
+  await promisify(execFile)(process.execPath,['scripts/backup.js',target],{cwd:path.resolve(import.meta.dirname,'..'),env:process.env});
+  assert.deepEqual(await readFile(path.join(target+'.files',row.path)),await readFile(mediaFilePath(row.path)));
+ });
+ await test('Артикулы каталога генерируются по категориям, формат и занятые номера защищены',async()=>{
+  const base={kind:'ingredient',name:'Автоартикул',type_id:type.id,unit:'кг',price:1,price_quantity:1};
+  for(const unit of ['г','мл','тонна'])assert.equal((await director.req('/material-catalog',{...base,unit})).status,400);
+  const proposed=await ok(director.req('/material-catalog/next-sku?kind=ingredient'));assert.match(proposed.sku,/^ИНГ-[0-9]{3}$/);
+  const records=await Promise.all([director.req('/material-catalog',base),director.req('/material-catalog',{...base,name:'Автоартикул второй'})]);assert.ok(records.every(x=>x.status===201));assert.notEqual(records[0].data.sku,records[1].data.sku);
+  const first=records[0].data;assert.equal((await director.req('/material-catalog',{...base,sku:first.sku})).status,409);
+  for(const sku of ['УКР-001','ИНГ-12','ИНГ-1234','ИНГ-abc','XXX-001'])assert.equal((await director.req('/material-catalog',{...base,sku})).status,400);
+  assert.equal((await director.req('/material-catalog/'+first.id,{...base,sku:records[1].data.sku,version:first.version},'PUT')).status,409);
+  assert.equal((await director.req('/material-catalog/'+first.id,{...base,sku:'123',version:first.version},'PUT')).status,400);
+  const decorationType=await ok(director.req('/catalog/material_types',{kind:'decoration',name:'Автоартикул украшения'}),201);const decoration=await ok(director.req('/material-catalog',{...base,kind:'decoration',type_id:decorationType.id}),201);assert.match(decoration.sku,/^УКР-[0-9]{3}$/);
+ });
+ await test('После трёх ошибок сервер блокирует вход на пять секунд',async()=>{
+  const bad=client();await bad.req('/session');
+  assert.equal((await bad.req('/login',{login:'nope',password:'bad'})).status,401);
+  assert.equal((await bad.req('/login',{login:'nope',password:'bad'})).status,401);
+  const r=await bad.req('/login',{login:'nope',password:'bad'});assert.equal(r.status,429);assert.equal(r.data.retryAfter,5);
+  assert.equal((await bad.req('/login',{login:'chief',password:'SecurePass8'})).status,429);
+ });
+}finally{
+ await new Promise(resolve=>server.close(resolve));app.locals.sessionStore.close();await pool.end();
+ await rm(testDir,{recursive:true,force:true});
+}

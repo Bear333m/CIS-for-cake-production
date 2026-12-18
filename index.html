@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Информационная система кондитерской фабрики</title>
+  <link rel="icon" type="image/png" href="/img/Logo_Color.png">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/public/app.css">
+  <script src="/public/app.js" type="module"></script>
+</head>
+<body>
+  <header class="main-header">
+    <div class="logo">
+      <img class="logo-img" src="/img/Logo_Color.png" alt="Логотип кондитерской фабрики">
+      <span class="logo-text">Кондитерская фабрика</span>
+    </div>
+    <div id="account" class="account"></div>
+  </header>
+  <main class="container">
+    <nav id="navigation" class="sub-nav" aria-label="Разделы системы" hidden></nav>
+    <section id="content" class="section active" aria-live="polite"><p>Подключение к системе…</p></section>
+  </main>
+  <footer class="main-footer">Информационная система изготовления тортов на заказ</footer>
+  <dialog id="modal" aria-labelledby="modal-title">
+    <div class="modal-heading"><h2 id="modal-title"></h2><button class="btn btn-secondary btn-small" type="button" data-action="close-modal" aria-label="Закрыть окно">✕</button></div>
+    <div id="modal-content"></div>
+  </dialog>
+  <div id="toast" class="app-toast" role="status" aria-live="polite" hidden></div>
+  <noscript>Для работы системы включите JavaScript в браузере.</noscript>
+</body>
+</html>

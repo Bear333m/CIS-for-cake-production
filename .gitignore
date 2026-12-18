@@ -1,0 +1,50 @@
+# Dependencies and local tooling
+node_modules/
+.tools/
+.postgres/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data: database, uploaded files, backups and scratch files
+/data/
+/uploads/
+/backups/
+/work/
+**/backups/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.sqlite.files/
+
+# Assignment resources include original accounts and passwords
+/Материалы/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Test output and build artifacts
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+dist/
+
+# Operating system and editor local files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+.vscode/*.local.json
